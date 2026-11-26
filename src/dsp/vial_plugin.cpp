@@ -267,6 +267,7 @@ public:
     juce::ScopedLock lock(getCriticalSection());
     engine_->setSampleRate(sample_rate);
     engine_->updateAllModulationSwitches();
+    liveModRoutes(); /* live_mod: the routes' controls */
     midi_manager_->setSampleRate(sample_rate);
   }
 
@@ -346,6 +347,7 @@ public:
       current_time_seconds_ += chunk * sample_time;
       sample_offset += chunk;
     }
+    liveModRead(); /* live_mod: where the modulated controls are now */
 
     if (midi_messages.isEmpty() && engine_->getNumActiveVoices() == 0) {
       float peak = buffer->getMagnitude(0, num_samples);
@@ -561,6 +563,7 @@ public:
     disconnectModulation(src, dst);
     processModulationChanges();
     engine_->updateAllModulationSwitches();
+    liveModRoutes(); /* live_mod: the routes' controls */
   }
 
   void updateModulationSlot(const std::string &src, const std::string &dst, float amount) {
@@ -571,6 +574,7 @@ public:
     if (connectModulationSafe(src, dst, amount)) {
       processModulationChanges();
       engine_->updateAllModulationSwitches();
+      liveModRoutes(); /* live_mod: the routes' controls */
     }
   }
 
@@ -599,6 +603,7 @@ public:
     if (ok) {
       processModulationChanges();
       engine_->updateAllModulationSwitches();
+      liveModRoutes(); /* live_mod: the routes' controls */
     }
     return ok;
   }
@@ -807,6 +812,7 @@ public:
 
     processModulationChanges();
     engine_->updateAllModulationSwitches();
+    liveModRoutes(); /* live_mod: the routes' controls */
 
     setPresetName(file.getFileNameWithoutExtension());
     active_file_ = file;
@@ -1133,6 +1139,7 @@ public:
 
     processModulationChanges();
     engine_->updateAllModulationSwitches();
+    liveModRoutes(); /* live_mod: the routes' controls */
 
     setPresetName(file.getFileNameWithoutExtension());
     active_file_ = file;
@@ -1204,6 +1211,109 @@ private:
     return "";
   }
 
+public:
+  /* live_mod (get_param("live_mod")): every exposed control a modulation
+   * route reaches, with the engine's readouts of it (as Vital's own editor
+   * reads them), set with the routes (the engine held). The filters'
+   * cutoffs are always read: their key tracking moves them. */
+  static constexpr int kLiveVolume = -2; /* the "volume" key (not in kUiVialParams) */
+  static constexpr int kLiveMaxTaps = 32;
+  struct LiveTap {
+    int key = -1; /* index into kUiVialParams, or kLiveVolume */
+    vial::Value *knob = nullptr, *on = nullptr;
+    vial::Output *mono = nullptr, *poly = nullptr;
+    float min = 0.0f, max = 1.0f;
+  };
+  void liveModRoutes() {
+    live_n_.store(0);
+    vial::output_map &mono = engine_->getMonoModulations();
+    vial::output_map &poly = engine_->getPolyModulations();
+    const int num_ui = (int)(sizeof(kUiVialParams) / sizeof(kUiVialParams[0]));
+    int n = 0;
+    auto add = [&](const std::string &dst) {
+      if (n >= kLiveMaxTaps || !mono.count(dst) || !vial::Parameters::isParameter(dst))
+        return;
+      int k = -1;
+      if (dst == "volume")
+        k = kLiveVolume;
+      for (int j = 0; j < num_ui && k == -1; ++j)
+        if (dst == kUiVialParams[j])
+          k = j;
+      if (k == -1)
+        return; /* not a key of get_param's (a route's own amount, a control not exposed) */
+      for (int t = 0; t < n; ++t)
+        if (live_taps_[t].key == k)
+          return;
+      auto it = controls_.find(dst);
+      if (it == controls_.end() || it->second == nullptr)
+        return;
+      const vial::ValueDetails &d = vial::Parameters::getDetails(dst);
+      LiveTap &tp = live_taps_[n];
+      tp.key = k;
+      tp.knob = it->second;
+      tp.mono = mono[dst];
+      tp.poly = poly.count(dst) ? poly[dst] : nullptr;
+      /* the section's switch (osc_1_on, filter_2_on, delay_on...): a section
+       * that is off is not processed, its readout keeps an old value */
+      tp.on = nullptr;
+      size_t u1 = dst.find('_'), u2 = u1 == std::string::npos ? u1 : dst.find('_', u1 + 1);
+      if (u2 != std::string::npos && controls_.count(dst.substr(0, u2) + "_on"))
+        tp.on = controls_[dst.substr(0, u2) + "_on"];
+      else if (u1 != std::string::npos && controls_.count(dst.substr(0, u1) + "_on"))
+        tp.on = controls_[dst.substr(0, u1) + "_on"];
+      tp.min = d.min;
+      tp.max = d.max;
+      live_key_[n].store(k);
+      live_val_[n].store(liveUnits(tp, tp.knob->value()));
+      n++;
+    };
+    add("filter_1_cutoff");
+    add("filter_2_cutoff");
+    for (vial::ModulationConnection *c : mod_connections_)
+      if (c && !c->source_name.empty())
+        add(c->destination_name);
+    live_ntaps_ = n;
+    live_n_.store(n);
+  }
+
+  /* an engine value of a tapped control in get_param's units: the control's
+   * own value clamped to its range ("volume": get_param's 0..1 law) */
+  static float liveUnits(const LiveTap &tp, float v) {
+    if (tp.key == kLiveVolume)
+      return std::sqrt(std::clamp(v / 7399.4404f, 0.0f, 1.0f));
+    return std::clamp(v, tp.min, tp.max);
+  }
+
+  /* after each block (process(), the engine held): where each tapped control
+   * is now, mono plus the newest voice's share (the engine's poly readouts
+   * hold the last voice), as Vital's Wavetable3d::getOutputsTotal reads it;
+   * the knob where nothing modulates it (the readout is then switched off) */
+  void liveModRead() {
+    const int nv = engine_->getNumActiveVoices();
+    if (nv > 0) {
+      for (int t = 0; t < live_ntaps_; ++t) {
+        const LiveTap &tp = live_taps_[t];
+        float f = tp.knob->value();
+        if (tp.mono->owner && tp.mono->owner->enabled() && !(tp.on && tp.on->value() < 0.5f)) {
+          f = tp.mono->trigger_value[0];
+          if (tp.poly)
+            f += tp.poly->trigger_value[0];
+        }
+        live_val_[t].store(liveUnits(tp, f), std::memory_order_relaxed);
+      }
+    }
+    live_sounding_.store(nv > 0, std::memory_order_relaxed);
+  }
+
+  LiveTap live_taps_[kLiveMaxTaps];
+  int live_ntaps_ = 0; /* (the engine held) */
+  /* what get_param("live_mod") reads, lock-free: the keys, their values in
+   * get_param's units, and whether a voice sounds */
+  std::atomic<int> live_n_{0}, live_key_[kLiveMaxTaps];
+  std::atomic<float> live_val_[kLiveMaxTaps];
+  std::atomic<bool> live_sounding_{false};
+
+private:
   double current_time_seconds_;
   int silent_blocks_;
 };
@@ -1289,6 +1399,9 @@ typedef struct vial_instance_t {
     std::string active_src;
     std::string active_dst;
   } mod_slots[kNumModSlots];
+
+  /* live_mod: the engine that took the newest note (1: synth_aux, multi_core) */
+  std::atomic<int> live_newest{0};
 
   /* Pre-built JSON strings */
   char *ui_hierarchy_json;
@@ -2329,6 +2442,7 @@ static void v2_on_midi(void *instance, const uint8_t *msg, int len, int source) 
         if (prev_owner == 1 && inst->held_count[1] > 0) inst->held_count[1]--;
         inst->note_owner[note] = (int8_t)target;
         inst->held_count[target]++;
+        inst->live_newest.store(target, std::memory_order_relaxed);
         if (target == 0)
           inst->midi_queue.addEvent(juce::MidiMessage(mod_msg, len), 0);
         else
@@ -2349,6 +2463,8 @@ static void v2_on_midi(void *instance, const uint8_t *msg, int len, int source) 
       }
     } else {
       inst->midi_queue.addEvent(juce::MidiMessage(mod_msg, len), 0);
+      if (is_note_on)
+        inst->live_newest.store(0, std::memory_order_relaxed);
     }
   } else {
     juce::ScopedLock l(inst->midi_lock);
@@ -2851,6 +2967,35 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
 
   if (strcmp(key, "all_notes_off") == 0)
     return snprintf(buf, buf_len, "0");
+
+  /* live_mod (Pung): every exposed control the synth's own modulation moves
+   * (the matrix, the filters' key tracking), where the sound has it now for
+   * the newest voice, in the units get_param answers for that key (the
+   * engine's control value; "volume" its 0..1); {} while no voice sounds.
+   * Only reads what the render thread stored: no lock. */
+  if (strcmp(key, "live_mod") == 0) {
+    VialMoveInstance *e = inst->synth;
+    if (inst->multi_core && inst->synth_aux) {
+      VialMoveInstance *o = inst->synth_aux;
+      if (inst->live_newest.load(std::memory_order_relaxed) == 1)
+        std::swap(e, o);
+      if (!e->live_sounding_.load(std::memory_order_relaxed))
+        e = o;
+    }
+    const int num_ui = (int)(sizeof(kUiVialParams) / sizeof(kUiVialParams[0]));
+    const int n = e->live_sounding_.load(std::memory_order_relaxed) ? e->live_n_.load() : 0;
+    int off = snprintf(buf, buf_len, "{");
+    for (int t = 0, k = 0; t < n; ++t) {
+      const int p = e->live_key_[t].load(std::memory_order_relaxed);
+      const char *name = p == VialMoveInstance::kLiveVolume ? "volume" : (p >= 0 && p < num_ui ? kUiVialParams[p] : nullptr);
+      if (!name)
+        continue;
+      off += snprintf(buf + std::min(off, buf_len), off < buf_len ? buf_len - off : 0, "%s\"%s\":%.4f",
+                      k++ ? "," : "", name, (double)e->live_val_[t].load(std::memory_order_relaxed));
+    }
+    off += snprintf(buf + std::min(off, buf_len), off < buf_len ? buf_len - off : 0, "}");
+    return off;
+  }
 
   /* Generic Vial parameter getter */
   if (inst->synth->hasControl(key)) {
